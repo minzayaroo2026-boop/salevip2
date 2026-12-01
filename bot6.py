@@ -4,23 +4,27 @@ import re
 import json
 import time
 import html
+import uuid
+import base64
 import hashlib
 import threading
 import urllib.parse
-import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+import requests
 from flask import Flask, request, jsonify, render_template_string
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = os.environ.get("ADMIN_ID")
-DB_CHANNEL_ID = os.environ.get("DB_CHANNEL_ID")        # Private DB Channel ID (-100xxxxxxxxxx)
-REPORT_BOT_TOKEN = os.environ.get("REPORT_BOT_TOKEN")  # @translatemoviesken_bot Token
-REPORT_ADMIN_ID = os.environ.get("REPORT_ADMIN_ID") or ADMIN_ID
+DB_CHANNEL_ID = os.environ.get("DB_CHANNEL_ID")          # Private DB Channel ID (-100xxxxxxxxxx)
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "").strip()
+REPORT_URL = (os.environ.get("REPORT_URL") or "").strip().rstrip("/")  # @translatemoviesken_bot Render URL
+
+MM_TZ = timezone(timedelta(hours=6, minutes=30))
 
 bot = telebot.TeleBot(BOT_TOKEN)
-report_bot = telebot.TeleBot(REPORT_BOT_TOKEN.strip()) if (REPORT_BOT_TOKEN and REPORT_BOT_TOKEN.strip()) else None
 app = Flask(__name__)
 
 # ====================================================
@@ -31,7 +35,9 @@ BOT_LINK_2 = "https://t.me/Oursource2_bot"
 
 BOT_USERNAME = ""
 db_message_id = None
-pending_approvals = {}    # Admin မှ Approve ငွေပမာဏ ထည့်ရန် စောင့်နေသည့်စာရင်း
+db_lock = threading.Lock()
+pending_approvals = {}  # { admin_id_str: {"target_id": int, "prompt_msg_id": int, "pay_type": str, "ctx": str} }
+slip_cache = {}         # { short_id: {"target_id": int, "ctx": str, "pay_type": str, "amount": int, "txn": str, "cust_name": str} }
 
 # Database Data
 db_data = {
@@ -51,8 +57,12 @@ db_data = {
     "upgrade_admins": [
         "@beststoryken"
     ],
-    "used_slips": {}
+    "used_slips": {},
+    "used_txns": {}
 }
+
+def now_mm():
+    return datetime.now(MM_TZ)
 
 # ----------------------------------------------------
 # ၁။ Telegram Mini App HTML (လေးထောင့်ကွက် File Upload Box)
@@ -197,7 +207,7 @@ UPLOAD_PAGE_HTML = """
         return;
       }
       submitBtn.disabled = true;
-      submitBtn.textContent = "⏳ ပေးပို့နေပါသည်...";
+      submitBtn.textContent = "⏳ စစ်ဆေးပြီး ပေးပို့နေပါသည်...";
       statusBox.style.display = "none";
 
       try {
@@ -226,7 +236,215 @@ UPLOAD_PAGE_HTML = """
 """
 
 # ----------------------------------------------------
-# ၂။ Flask Routes (Mini App & Upload API)
+# ၂။ Gemini API ဖြင့် Slip ပုံထဲမှ ငွေပမာဏနှင့် Transaction No. ဖတ်ခြင်း
+# ----------------------------------------------------
+def analyze_slip_with_gemini(image_bytes, mime_type="image/jpeg"):
+    if not GEMINI_API_KEY:
+        return None
+    b64_img = base64.b64encode(image_bytes).decode("utf-8")
+    prompt = (
+        "Analyze this Myanmar mobile payment slip screenshot (KPay, WavePay, CB Pay, AYA Pay, etc.). "
+        "Return ONLY valid JSON with these exact keys:\n"
+        '{"amount": 0, "transaction_no": "", "pay_type": "", "date_time": "", "receiver": ""}\n'
+        "Rules:\n"
+        "- amount: positive integer in MMK (Kyats) only, without commas or currency symbols (e.g. 5000). Use 0 if unreadable.\n"
+        "- transaction_no: exact transaction ID/reference number string without spaces. Empty string if not found.\n"
+        "- pay_type: e.g. KPay, WavePay, etc.\n"
+        "- date_time: transfer date and time shown on slip.\n"
+        "- receiver: recipient name and/or phone number shown on slip."
+    )
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": mime_type or "image/jpeg", "data": b64_img}}
+            ]
+        }],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1}
+    }
+
+    candidates = []
+    if GEMINI_MODEL:
+        candidates.append(GEMINI_MODEL)
+    for m in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"]:
+        if m not in candidates:
+            candidates.append(m)
+
+    for model_name in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        try:
+            resp = requests.post(url, json=payload, timeout=25)
+            if resp.status_code == 200:
+                body = resp.json()
+                text = body["candidates"][0]["content"]["parts"][0]["text"].strip()
+                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+                parsed = json.loads(text)
+                amt = parse_money_amount(parsed.get("amount", 0))
+                txn = re.sub(r"\s+", "", str(parsed.get("transaction_no") or "")).strip()
+                return {
+                    "amount": amt,
+                    "transaction_no": txn,
+                    "pay_type": str(parsed.get("pay_type") or "").strip(),
+                    "date_time": str(parsed.get("date_time") or "").strip(),
+                    "receiver": str(parsed.get("receiver") or "").strip(),
+                    "model": model_name
+                }
+            elif resp.status_code in (404, 400):
+                print(f"Gemini model {model_name} unavailable ({resp.status_code}), trying next...")
+                continue
+            else:
+                print(f"Gemini API error ({model_name}): {resp.status_code} {resp.text[:200]}")
+        except Exception as e:
+            print(f"Gemini request error ({model_name}): {e}")
+    return None
+
+# ----------------------------------------------------
+# ၃။ Report Bot (@translatemoviesken_bot) ဆီ HTTP API ဖြင့် ပို့ခြင်း
+# ----------------------------------------------------
+def post_to_report_bot(endpoint, payload):
+    if not REPORT_URL:
+        return False
+    url = f"{REPORT_URL}{endpoint}"
+    payload["admin_id"] = str(ADMIN_ID or "")
+    for attempt in range(2):
+        try:
+            r = requests.post(url, json=payload, timeout=25)
+            if r.status_code == 200 and r.json().get("ok"):
+                return True
+            print(f"Report API error ({endpoint}): {r.status_code} {r.text[:200]}")
+        except Exception as e:
+            print(f"Report API request error (try {attempt+1}): {e}")
+            time.sleep(2)
+    return False
+
+def send_income_to_report_bot(customer_name, item_label, pay_type, money_num, txn_no=""):
+    dt = now_mm()
+    payload = {
+        "bot": f"@{BOT_USERNAME}",
+        "customer": customer_name,
+        "item": item_label,
+        "pay_type": pay_type or "KPay",
+        "txn_no": txn_no or "",
+        "date": dt.strftime("%Y-%m-%d"),
+        "time": dt.strftime("%H:%M"),
+        "money": int(money_num)
+    }
+    return post_to_report_bot("/api/add_income", payload)
+
+def send_accept_to_report_bot(channel_id, channel_title, user_id, customer_name):
+    dt = now_mm()
+    payload = {
+        "bot": f"@{BOT_USERNAME}",
+        "channel_id": str(channel_id),
+        "channel": channel_title or "VIP Channel",
+        "user_id": str(user_id),
+        "customer": customer_name,
+        "date": dt.strftime("%Y-%m-%d"),
+        "time": dt.strftime("%H:%M")
+    }
+    threading.Thread(target=post_to_report_bot, args=("/api/add_accept", payload), daemon=True).start()
+
+# ----------------------------------------------------
+# ၄။ Slip Processing (Mini App + Direct Photo နှစ်မျိုးလုံးအတွက်)
+# ----------------------------------------------------
+def process_payment_slip(uid, display_name, raw_name, file_bytes, filename, mime_type, ctx_label, chosen_pay, note, source_label):
+    load_db()
+    slip_hash = hashlib.sha256(file_bytes).hexdigest()[:16]
+    now_str = now_mm().strftime("%Y-%m-%d %H:%M")
+
+    # Gemini API ဖြင့် ပုံထဲက အချက်အလက် ဖတ်ခြင်း
+    ai_info = analyze_slip_with_gemini(file_bytes, mime_type)
+    ai_amount = ai_info["amount"] if ai_info else 0
+    ai_txn = ai_info["transaction_no"] if ai_info else ""
+    ai_pay = (ai_info["pay_type"] if (ai_info and ai_info["pay_type"]) else chosen_pay) or "KPay"
+    ai_time = ai_info["date_time"] if ai_info else ""
+    ai_receiver = ai_info["receiver"] if ai_info else ""
+
+    used_slips = db_data.setdefault("used_slips", {})
+    used_txns = db_data.setdefault("used_txns", {})
+
+    prev_by_hash = used_slips.get(slip_hash)
+    prev_by_txn = used_txns.get(ai_txn) if (ai_txn and len(ai_txn) >= 6) else None
+    prev_record = prev_by_txn or prev_by_hash
+    is_duplicate = bool(prev_record)
+    dup_reason = "Transaction No. ထပ်နေသည်" if prev_by_txn else ("ပြေစာပုံ ထပ်နေသည်" if prev_by_hash else "")
+
+    if not is_duplicate:
+        used_slips[slip_hash] = f"{raw_name} ({now_str})"
+        if ai_txn and len(ai_txn) >= 6:
+            used_txns[ai_txn] = f"{raw_name} ({now_str})"
+        save_db()
+
+    # 1-Click Approve အတွက် Cache သိမ်းခြင်း
+    short_id = uuid.uuid4().hex[:8]
+    final_item = f"{ctx_label} - {note}" if note else ctx_label
+    slip_cache[short_id] = {
+        "target_id": uid,
+        "ctx": final_item,
+        "pay_type": ai_pay,
+        "amount": ai_amount,
+        "txn": ai_txn,
+        "cust_name": raw_name
+    }
+    if len(slip_cache) > 200:
+        for old_k in list(slip_cache.keys())[:-200]:
+            del slip_cache[old_k]
+
+    safe_note = html.escape(note) if note else "မှတ်ချက်မပါပါ"
+    ai_lines = []
+    if ai_info:
+        ai_lines.append(f"🤖 <b>AI ဖတ်ချက်:</b>")
+        ai_lines.append(f"• 💰 ငွေပမာဏ: <b>{ai_amount:,} Ks</b>" if ai_amount > 0 else "• 💰 ငွေပမာဏ: <i>ဖတ်မရပါ</i>")
+        if ai_txn:
+            ai_lines.append(f"• 🔢 Txn No: <code>{html.escape(ai_txn)}</code>")
+        if ai_time:
+            ai_lines.append(f"• 🕒 Slip အချိန်: {html.escape(ai_time)}")
+        if ai_receiver:
+            ai_lines.append(f"• 👤 လက်ခံသူ: {html.escape(ai_receiver)}")
+    else:
+        ai_lines.append("🤖 <b>AI ဖတ်ချက်:</b> <i>မဖတ်နိုင်ပါ (GEMINI_API_KEY စစ်ပါ)</i>")
+    ai_block = "\n".join(ai_lines)
+
+    if ADMIN_ID:
+        photo_io = io.BytesIO(file_bytes)
+        photo_io.name = filename or "slip.jpg"
+        if is_duplicate:
+            caption_text = (
+                f"🚨 <b>DUPLICATE SLIP ({html.escape(dup_reason)})!</b> (@{BOT_USERNAME})\n\n"
+                f"👤 လက်ရှိပို့သူ: {display_name}\n"
+                f"🆔 User ID: <code>{uid}</code>\n"
+                f"📌 ယခင်မှတ်တမ်း: {html.escape(str(prev_record))}\n"
+                f"🎬 အမျိုးအစား: <b>{html.escape(ctx_label)}</b>\n"
+                f"💳 Pay: <b>{html.escape(ai_pay)}</b>\n"
+                f"📝 မှတ်ချက်: {safe_note}\n\n"
+                f"{ai_block}"
+            )
+        else:
+            caption_text = (
+                f"🧾 <b>Payment Slip အသစ်! ({html.escape(source_label)})</b> (@{BOT_USERNAME})\n"
+                f"👤 ပေးပို့သူ: {display_name}\n"
+                f"🆔 User ID: <code>{uid}</code>\n"
+                f"🎬 အမျိုးအစား: <b>{html.escape(ctx_label)}</b>\n"
+                f"💳 Pay: <b>{html.escape(ai_pay)}</b>\n"
+                f"🕒 အချိန်: {now_str}\n"
+                f"📝 မှတ်ချက်: {safe_note}\n\n"
+                f"{ai_block}"
+            )
+        try:
+            bot.send_photo(
+                ADMIN_ID,
+                photo_io,
+                caption=caption_text[:1020],
+                parse_mode="HTML",
+                reply_markup=get_admin_slip_buttons(short_id, uid, ai_amount)
+            )
+        except Exception as e:
+            print(f"Admin send_photo error: {e}")
+
+    return is_duplicate, ai_pay
+
+# ----------------------------------------------------
+# ၅။ Flask Routes (Mini App & Upload API)
 # ----------------------------------------------------
 @app.route('/')
 def home():
@@ -249,7 +467,6 @@ def api_upload_slip():
 
     if not file:
         return jsonify({"ok": False, "error": "ပြေစာပုံ မပါဝင်ပါ"}), 400
-
     file_bytes = file.read()
     if not file_bytes:
         return jsonify({"ok": False, "error": "ဖိုင်အလွတ် ဖြစ်နေပါသည်"}), 400
@@ -267,44 +484,11 @@ def api_upload_slip():
         except Exception:
             pass
 
-    load_db()
-    slip_hash = hashlib.sha256(file_bytes).hexdigest()[:16]
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    used_slips = db_data.setdefault("used_slips", {})
-    prev_record = used_slips.get(slip_hash)
-    is_duplicate = bool(prev_record)
-    safe_note = html.escape(note) if note else "မှတ်ချက်မပါပါ"
-
-    if not is_duplicate:
-        used_slips[slip_hash] = f"{raw_name} ({now_str})"
-        save_db()
-
-    if ADMIN_ID:
-        photo_io = io.BytesIO(file_bytes)
-        photo_io.name = file.filename or "slip.jpg"
-        if is_duplicate:
-            caption_text = (
-                f"🚨 <b>DUPLICATE SLIP (ပြေစာထပ်နေပါသည်)!</b> (@{BOT_USERNAME})\n\n"
-                f"👤 လက်ရှိပို့သူ: {display_name} (ID: <code>{uid}</code>)\n"
-                f"📌 ယခင်မှတ်တမ်း: {html.escape(str(prev_record))}\n"
-                f"🎬 အမျိုးအစား: <b>{html.escape(ctx_label)}</b>\n"
-                f"💳 ငွေလွှဲသည့် Pay: <b>{html.escape(pay_type)}</b>\n"
-                f"📝 မှတ်ချက်: {safe_note}"
-            )
-        else:
-            caption_text = (
-                f"🧾 <b>Payment Slip အသစ်! (Mini App Upload)</b> (@{BOT_USERNAME})\n"
-                f"👤 ပေးပို့သူ: {display_name}\n"
-                f"🆔 User ID: <code>{uid}</code>\n"
-                f"🎬 အမျိုးအစား: <b>{html.escape(ctx_label)}</b>\n"
-                f"💳 ငွေလွှဲသည့် Pay: <b>{html.escape(pay_type)}</b>\n"
-                f"🕒 အချိန်: {now_str}\n"
-                f"📝 မှတ်ချက်: {safe_note}"
-            )
-        try:
-            bot.send_photo(ADMIN_ID, photo_io, caption=caption_text, parse_mode="HTML", reply_markup=get_admin_slip_buttons(uid))
-        except Exception as e:
-            print(f"Admin send_photo error: {e}")
+    mime_type = file.mimetype or "image/jpeg"
+    is_duplicate, ai_pay = process_payment_slip(
+        uid, display_name, raw_name, file_bytes, file.filename or "slip.jpg",
+        mime_type, ctx_label, pay_type, note, "Mini App"
+    )
 
     if uid:
         try:
@@ -319,7 +503,7 @@ def api_upload_slip():
                 bot.send_message(
                     uid,
                     f"ကျေးဇူးတင်ပါတယ် <b>{display_name}</b> ခင်ဗျာ 🙏\n\n"
-                    f"✅ <b>{html.escape(ctx_label)} ({html.escape(pay_type)})</b> အတွက် ငွေလွှဲပြေစာပုံကို Admin ထံ ပေးပို့ပြီးပါပြီ။ ခေတ္တစောင့်ဆိုင်းပေးပါဗျ။",
+                    f"✅ <b>{html.escape(ctx_label)} ({html.escape(ai_pay)})</b> အတွက် ငွေလွှဲပြေစာပုံကို Admin ထံ ပေးပို့ပြီးပါပြီ။ ခေတ္တစောင့်ဆိုင်းပေးပါဗျ။",
                     parse_mode="HTML",
                     reply_markup=get_main_buttons()
                 )
@@ -338,13 +522,13 @@ def background_tasks():
         url = os.environ.get("RENDER_EXTERNAL_URL")
         if url:
             try:
-                urllib.request.urlopen(url, timeout=10)
+                requests.get(url, timeout=10)
             except Exception as e:
                 print(f"Ping error: {e}")
         load_db()
 
 # ----------------------------------------------------
-# ၃။ Private Channel Database
+# ၆။ Private Channel Database (Document + Text Backward Compatible)
 # ----------------------------------------------------
 def normalize_packages(pkgs):
     for k, v in pkgs.items():
@@ -365,96 +549,74 @@ def load_db():
     global db_data, db_message_id
     if not DB_CHANNEL_ID:
         return
-    try:
-        chat = bot.get_chat(DB_CHANNEL_ID)
-        if chat.pinned_message and chat.pinned_message.text:
-            db_message_id = chat.pinned_message.message_id
-            loaded = json.loads(chat.pinned_message.text)
-            if isinstance(loaded, dict):
-                if "packages" in loaded and isinstance(loaded["packages"], dict):
-                    db_data["packages"] = normalize_packages(loaded["packages"])
-                if "payments" in loaded and isinstance(loaded["payments"], list):
-                    db_data["payments"] = loaded["payments"]
-                if "upgrades" in loaded and isinstance(loaded["upgrades"], dict):
-                    db_data["upgrades"] = loaded["upgrades"]
-                if "upgrade_admins" in loaded and isinstance(loaded["upgrade_admins"], list):
-                    db_data["upgrade_admins"] = loaded["upgrade_admins"]
-                if "used_slips" in loaded and isinstance(loaded["used_slips"], dict):
-                    db_data["used_slips"] = loaded["used_slips"]
-    except Exception as e:
-        print(f"DB Load error: {e}")
+    with db_lock:
+        try:
+            chat = bot.get_chat(DB_CHANNEL_ID)
+            pm = chat.pinned_message
+            if not pm:
+                return
+            db_message_id = pm.message_id
+            raw_json = None
+            if pm.document:
+                finfo = bot.get_file(pm.document.file_id)
+                raw_json = bot.download_file(finfo.file_path).decode("utf-8")
+            elif pm.text:
+                raw_json = pm.text
+            if raw_json:
+                loaded = json.loads(raw_json)
+                if isinstance(loaded, dict):
+                    if isinstance(loaded.get("packages"), dict):
+                        db_data["packages"] = normalize_packages(loaded["packages"])
+                    if isinstance(loaded.get("payments"), list):
+                        db_data["payments"] = loaded["payments"]
+                    if isinstance(loaded.get("upgrades"), dict):
+                        db_data["upgrades"] = loaded["upgrades"]
+                    if isinstance(loaded.get("upgrade_admins"), list):
+                        db_data["upgrade_admins"] = loaded["upgrade_admins"]
+                    if isinstance(loaded.get("used_slips"), dict):
+                        db_data["used_slips"] = loaded["used_slips"]
+                    if isinstance(loaded.get("used_txns"), dict):
+                        db_data["used_txns"] = loaded["used_txns"]
+        except Exception as e:
+            print(f"DB Load error: {e}")
 
 def save_db():
     global db_message_id
     if not DB_CHANNEL_ID:
         return False
-    used = db_data.get("used_slips", {})
-    if len(used) > 45:
-        for old_k in list(used.keys())[:-45]:
-            del used[old_k]
+    with db_lock:
+        for key in ("used_slips", "used_txns"):
+            d = db_data.setdefault(key, {})
+            if len(d) > 2000:
+                for old_k in list(d.keys())[:-2000]:
+                    del d[old_k]
 
-    json_text = json.dumps(db_data, ensure_ascii=False)
-    try:
-        if db_message_id:
-            bot.edit_message_text(json_text, chat_id=DB_CHANNEL_ID, message_id=db_message_id)
-        else:
-            msg = bot.send_message(DB_CHANNEL_ID, json_text)
-            bot.pin_chat_message(DB_CHANNEL_ID, msg.message_id, disable_notification=True)
-            db_message_id = msg.message_id
-        return True
-    except Exception as e:
-        print(f"DB Save error: {e}")
+        json_bytes = json.dumps(db_data, ensure_ascii=False, indent=2).encode("utf-8")
+        bio = io.BytesIO(json_bytes)
+        bio.name = "vip_db.json"
+        old_id = db_message_id
         try:
-            msg = bot.send_message(DB_CHANNEL_ID, json_text)
+            msg = bot.send_document(DB_CHANNEL_ID, bio, caption=f"VIP DB Backup ({now_mm().strftime('%Y-%m-%d %H:%M')})")
             bot.pin_chat_message(DB_CHANNEL_ID, msg.message_id, disable_notification=True)
             db_message_id = msg.message_id
+            if old_id and old_id != msg.message_id:
+                try:
+                    bot.delete_message(DB_CHANNEL_ID, old_id)
+                except Exception:
+                    pass
             return True
-        except Exception as e2:
-            print(f"DB Fallback Save error: {e2}")
+        except Exception as e:
+            print(f"DB Save error: {e}")
             return False
 
-def compute_media_hash(message):
-    try:
-        if message.photo:
-            file_info = bot.get_file(message.photo[-1].file_id)
-        elif message.document:
-            file_info = bot.get_file(message.document.file_id)
-        else:
-            return None
-        file_bytes = bot.download_file(file_info.file_path)
-        return hashlib.sha256(file_bytes).hexdigest()[:16]
-    except Exception as e:
-        print(f"Hash error: {e}")
-        return None
-
 def parse_money_amount(text):
-    if not text:
+    if text is None:
         return 0
     cleaned = re.sub(r"[^\d]", "", str(text))
     return int(cleaned) if cleaned else 0
 
-def send_income_to_report_bot(customer_name, item_label, amount_str, money_num):
-    if not report_bot or not REPORT_ADMIN_ID:
-        return False
-    payload = {
-        "type": "INCOME_RECORD",
-        "bot": f"@{BOT_USERNAME}",
-        "customer": customer_name,
-        "item": item_label,
-        "date": datetime.now().strftime("%Y-%m-%d"),
-        "time": datetime.now().strftime("%H:%M"),
-        "money_text": amount_str,
-        "money": money_num
-    }
-    try:
-        report_bot.send_message(REPORT_ADMIN_ID, json.dumps(payload, ensure_ascii=False))
-        return True
-    except Exception as e:
-        print(f"Report bot send error: {e}")
-        return False
-
 # ----------------------------------------------------
-# ၄။ UI Helpers & Mini App Button Builder
+# ၇။ UI Helpers & Buttons
 # ----------------------------------------------------
 def get_raw_name(user):
     full = f"{user.first_name or ''} {user.last_name or ''}".strip()
@@ -476,9 +638,7 @@ def get_unique_payment_types():
         t = str(p.get("type", "")).strip()
         if t and t not in seen:
             seen.append(t)
-    if not seen:
-        seen = ["KPay", "Wave"]
-    return seen
+    return seen or ["KPay", "Wave"]
 
 def make_slip_upload_button(user_id, ctx_label):
     base_url = (os.environ.get("WEBAPP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
@@ -493,10 +653,7 @@ def format_payments_block():
         return "💳 <b>ငွေလွှဲရန် အကောင့်များ</b>\n• Admin ထံ ဆက်သွယ်မေးမြန်းပါ။"
     lines = ["💳 <b>ငွေလွှဲရန် အကောင့်များ</b>"]
     for p in payments:
-        p_type = html.escape(p.get("type", "Payment"))
-        p_num = html.escape(p.get("number", ""))
-        p_name = html.escape(p.get("name", ""))
-        lines.append(f"📱 <b>{p_type}</b> – <code>{p_num}</code> ({p_name})")
+        lines.append(f"📱 <b>{html.escape(p.get('type', 'Payment'))}</b> – <code>{html.escape(p.get('number', ''))}</code> ({html.escape(p.get('name', ''))})")
     return "\n".join(lines)
 
 def format_upgrade_admins_block():
@@ -512,34 +669,36 @@ def get_main_buttons():
     markup = InlineKeyboardMarkup(row_width=1)
     for k in get_sorted_pkg_keys():
         pkg = db_data["packages"][k]
-        label = pkg.get("label", f"{k} Movies")
-        price = pkg.get("price", "")
-        markup.add(InlineKeyboardButton(f"🎥 {label} – {price}", callback_data=f"pkg_{k}"))
+        markup.add(InlineKeyboardButton(f"🎥 {pkg.get('label', f'{k} Movies')} – {pkg.get('price', '')}", callback_data=f"pkg_{k}"))
     markup.add(InlineKeyboardButton("♻️ သက်တမ်းတိုး / Upgrade (10->20 / 10->30)", callback_data="menu_upgrade"))
     return markup
 
-def get_admin_slip_buttons(user_id):
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        InlineKeyboardButton("✅ Approve (ဝင်ငွေမှတ်မည်)", callback_data=f"app_ask_{user_id}"),
-        InlineKeyboardButton("⚠️ Slip ပြန်ပို့ခိုင်းမည်", callback_data=f"reject_{user_id}")
-    )
+def get_admin_slip_buttons(short_id, user_id, ai_amount=0):
+    markup = InlineKeyboardMarkup(row_width=1)
+    if ai_amount and ai_amount > 0:
+        markup.add(InlineKeyboardButton(f"✅ Approve ({ai_amount:,} Ks မှတ်မည်)", callback_data=f"qapp_{short_id}"))
+    markup.add(InlineKeyboardButton("✏️ ပြင်ပြီး Approve မည် (Item | Amount)", callback_data=f"mapp_{short_id}_{user_id}"))
+    markup.add(InlineKeyboardButton("⚠️ Slip ပြန်ပို့ခိုင်းမည်", callback_data=f"reject_{user_id}"))
     return markup
+
+def append_status_to_msg(msg, status_line):
+    try:
+        if msg.caption is not None:
+            bot.edit_message_caption(f"{msg.caption}\n\n{status_line}"[:1020], chat_id=msg.chat.id, message_id=msg.message_id)
+        elif msg.text is not None:
+            bot.edit_message_text(f"{msg.text}\n\n{status_line}"[:4090], chat_id=msg.chat.id, message_id=msg.message_id)
+    except Exception:
+        pass
 
 def build_start_message(user):
     display_name = get_user_display(user)
-
     pkg_lines = []
     for k in get_sorted_pkg_keys():
         pkg = db_data["packages"][k]
-        label = html.escape(pkg.get("label", f"{k} Movies"))
-        price = html.escape(pkg.get("price", ""))
         extra = " <i>(အထူးကား 2,000 Ks)</i>" if k == "1" else ""
-        pkg_lines.append(f"🎥 {label} – <b>{price}</b>{extra}")
+        pkg_lines.append(f"🎥 {html.escape(pkg.get('label', f'{k} Movies'))} – <b>{html.escape(pkg.get('price', ''))}</b>{extra}")
 
-    upg_lines = []
-    for _, item in db_data.get("upgrades", {}).items():
-        upg_lines.append(f"⚡ {html.escape(item['label'])} – <b>{html.escape(item['price'])}</b>")
+    upg_lines = [f"⚡ {html.escape(item['label'])} – <b>{html.escape(item['price'])}</b>" for _, item in db_data.get("upgrades", {}).items()]
 
     return (
         f"မင်္ဂလာပါ <b>{display_name}</b> ခင်ဗျာ 🙏\n\n"
@@ -558,14 +717,46 @@ def build_start_message(user):
     )
 
 def extract_target_user_id(reply_msg):
-    if reply_msg.forward_from:
+    if not reply_msg:
+        return None
+    if getattr(reply_msg, "forward_from", None):
         return reply_msg.forward_from.id
     text_to_search = reply_msg.text or reply_msg.caption or ""
-    match = re.search(r"User ID:\s*(\d+)", text_to_search)
-    return int(match.group(1)) if match else None
+    # 🆔 123456, User ID: 123456, ID: 123456 အကုန်ဖမ်းမိအောင် စစ်ခြင်း
+    for pattern in [r"User ID:\s*(\d+)", r"\bID:\s*(\d+)", r"🆔\s*(\d+)"]:
+        match = re.search(pattern, text_to_search)
+        if match:
+            return int(match.group(1))
+    return None
+
+def forward_admin_reply_to_customer(message, target_id):
+    try:
+        ct = message.content_type
+        if ct == "text":
+            bot.send_message(target_id, f"📩 <b>Admin မှ စာ -</b>\n\n{html.escape(message.text)}", parse_mode="HTML")
+        elif ct == "photo":
+            cap = f"📩 <b>Admin မှ ပုံ -</b>\n{html.escape(message.caption)}" if message.caption else "📩 <b>Admin မှ ပုံ</b>"
+            bot.send_photo(target_id, message.photo[-1].file_id, caption=cap, parse_mode="HTML")
+        elif ct == "document":
+            cap = f"📩 <b>Admin မှ ဖိုင် -</b>\n{html.escape(message.caption)}" if message.caption else "📩 <b>Admin မှ ဖိုင်</b>"
+            bot.send_document(target_id, message.document.file_id, caption=cap, parse_mode="HTML")
+        elif ct == "video":
+            cap = f"📩 <b>Admin မှ ဗီဒီယို -</b>\n{html.escape(message.caption)}" if message.caption else "📩 <b>Admin မှ ဗီဒီယို</b>"
+            bot.send_video(target_id, message.video.file_id, caption=cap, parse_mode="HTML")
+        elif ct == "voice":
+            bot.send_voice(target_id, message.voice.file_id, caption="📩 Admin မှ အသံဖိုင်")
+        elif ct == "audio":
+            bot.send_audio(target_id, message.audio.file_id)
+        elif ct == "sticker":
+            bot.send_sticker(target_id, message.sticker.file_id)
+        else:
+            bot.copy_message(target_id, message.chat.id, message.message_id)
+        bot.reply_to(message, f"✅ Customer (<code>{target_id}</code>) ဆီ ပြန်ပို့ပြီးပါပြီ။", parse_mode="HTML")
+    except Exception as e:
+        bot.reply_to(message, f"❌ Customer ဆီ ပို့မရပါ: {e}")
 
 # ----------------------------------------------------
-# ၅။ Channel Join Request Auto-DM + Admin Accept/Decline
+# ၈။ Channel Join Request & Manual Accept Tracking
 # ----------------------------------------------------
 @bot.chat_join_request_handler()
 def handle_join_request(req):
@@ -606,23 +797,42 @@ def handle_join_request(req):
         except Exception as e:
             print(f"Admin notify error: {e}")
 
+@bot.chat_member_handler()
+def handle_chat_member_update(update):
+    # Channel ထဲမှာ ကိုယ်တိုင်ဝင် Accept လုပ်လိုက်ရင်လည်း Auto စာရင်းမှတ်ပေးမည်
+    try:
+        old_status = update.old_chat_member.status
+        new_status = update.new_chat_member.status
+        if old_status in ("left", "kicked", "restricted") and new_status == "member":
+            chat = update.chat
+            if str(chat.id) == str(DB_CHANNEL_ID):
+                return
+            user = update.new_chat_member.user
+            if user.is_bot:
+                return
+            send_accept_to_report_bot(chat.id, chat.title or f"Channel_{chat.id}", user.id, get_raw_name(user))
+    except Exception as e:
+        print(f"chat_member track error: {e}")
+
 # ----------------------------------------------------
-# ၆။ Admin Commands
+# ၉။ Admin Commands
 # ----------------------------------------------------
 @bot.message_handler(commands=['admin'])
 def set_admin(message):
     global ADMIN_ID
     ADMIN_ID = str(message.chat.id)
     db_status = "✅ ချိတ်ဆက်ပြီး" if DB_CHANNEL_ID else "⚠️ DB_CHANNEL_ID မထည့်ရသေးပါ"
-    rep_status = "✅ ချိတ်ဆက်ပြီး" if report_bot else "⚠️ REPORT_BOT_TOKEN မထည့်ရသေးပါ"
+    rep_status = f"✅ {REPORT_URL}" if REPORT_URL else "⚠️ REPORT_URL မထည့်ရသေးပါ"
+    ai_status = "✅ ချိတ်ဆက်ပြီး" if GEMINI_API_KEY else "⚠️ GEMINI_API_KEY မထည့်ရသေးပါ"
     webapp_url = os.environ.get("WEBAPP_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "မရှိသေးပါ"
     bot.reply_to(
         message,
         f"✅ <b>Admin အဖြစ် သတ်မှတ်ပြီးပါပြီ!</b> (@{BOT_USERNAME})\n"
         f"🆔 Admin ID: <code>{ADMIN_ID}</code>\n"
         f"🗄 DB Channel: {db_status}\n"
-        f"📊 Report Bot: {rep_status}\n"
-        f"🌐 Mini App URL: {html.escape(webapp_url)}\n\n"
+        f"🤖 Gemini OCR: {ai_status}\n"
+        f"📊 Report API: {html.escape(rep_status)}\n"
+        f"🌐 Mini App: {html.escape(webapp_url)}\n\n"
         f"⚙️ <b>Admin Commands -</b>\n"
         f"• <code>/addpay Wave | 09xxxxxxxxx | Min Zayar Oo</code> / <code>/delpay 1</code>\n"
         f"• <code>/addlink 10 Channel 1 | https://t.me/+xxxxx</code> / <code>/dellink 10 1</code>\n"
@@ -821,8 +1031,45 @@ def show_settings(message):
     )
 
 # ----------------------------------------------------
-# ၇။ Callback Handlers
+# ၁၀။ Callback Handlers
 # ----------------------------------------------------
+def finalize_approval(admin_chat_id, target_id, item_label, pay_type, money_num, txn_no="", cust_name=None, source_msg=None):
+    if not cust_name:
+        cust_name = f"User_{target_id}"
+        try:
+            chat_info = bot.get_chat(target_id)
+            cust_name = f"{chat_info.first_name or ''} {chat_info.last_name or ''}".strip() or (f"@{chat_info.username}" if chat_info.username else cust_name)
+        except Exception:
+            pass
+
+    try:
+        bot.send_message(
+            target_id,
+            f"🎉 <b>ဂုဏ်ယူပါတယ်ခင်ဗျာ!</b>\n\n"
+            f"✅ လူကြီးမင်း၏ Payment Slip ကို Admin မှ အတည်ပြုပြီးပါပြီ (<b>{html.escape(item_label)}</b>)။\n"
+            f"📢 သက်ဆိုင်ရာ Channel Link တွင် Join Request နှိပ်ထားပေးပါဗျ 🙏",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+    sent_rep = send_income_to_report_bot(cust_name, item_label, pay_type, money_num, txn_no)
+    rep_note = "📊 @translatemoviesken_bot ဝင်ငွေစာရင်းထဲ ပို့ပြီးပါပြီ!" if sent_rep else "⚠️ REPORT_URL စစ်ဆေးပါ (စာရင်းမရောက်သေးပါ)"
+
+    if source_msg:
+        append_status_to_msg(source_msg, f"✅ [Approved: {item_label} | {money_num:,} Ks]")
+
+    bot.send_message(
+        admin_chat_id,
+        f"✅ <b>Approve ပြီးပါပြီ!</b>\n"
+        f"👤 Customer: <b>{html.escape(cust_name)}</b>\n"
+        f"🎬 Item: <b>{html.escape(item_label)}</b>\n"
+        f"💳 Pay: <b>{html.escape(pay_type)}</b>\n"
+        f"💰 Money: <b>{money_num:,} Ks</b>\n"
+        f"{rep_note}",
+        parse_mode="HTML"
+    )
+
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
     data = call.data
@@ -902,7 +1149,14 @@ def handle_callbacks(call):
         )
         return
 
+    # Admin-only callbacks
     if ADMIN_ID and str(call.message.chat.id) != str(ADMIN_ID):
+        return
+
+    if data == "cancel_app":
+        pending_approvals.pop(str(call.message.chat.id), None)
+        bot.answer_callback_query(call.id, "ပယ်ဖျက်ပြီးပါပြီ")
+        append_status_to_msg(call.message, "❌ [ပယ်ဖျက်ပြီး]")
         return
 
     if data.startswith("jr_acc_"):
@@ -910,12 +1164,25 @@ def handle_callbacks(call):
         chat_id, target_id = int(parts[2]), int(parts[3])
         try:
             bot.approve_chat_join_request(chat_id, target_id)
+            ch_title = "VIP Channel"
+            try:
+                ch_title = bot.get_chat(chat_id).title or ch_title
+            except Exception:
+                pass
+            cust_name = f"User_{target_id}"
+            try:
+                uinfo = bot.get_chat(target_id)
+                cust_name = f"{uinfo.first_name or ''} {uinfo.last_name or ''}".strip() or (f"@{uinfo.username}" if uinfo.username else cust_name)
+            except Exception:
+                pass
+            send_accept_to_report_bot(chat_id, ch_title, target_id, cust_name)
+
             try:
                 bot.send_message(target_id, "🎉 <b>ဂုဏ်ယူပါတယ်ခင်ဗျာ!</b>\n\n✅ VIP Channel Join Request ကို Admin မှ လက်ခံ (Accept) ပေးလိုက်ပါပြီ။ ဝင်ရောက်ကြည့်ရှုနိုင်ပါပြီဗျ 🙏", parse_mode="HTML")
             except Exception:
                 pass
-            bot.answer_callback_query(call.id, "✅ Channel ထဲ လက်ခံပြီးပါပြီ!")
-            bot.edit_message_text(call.message.text + "\n\n✅ [Channel ထဲ Accept လုပ်ပြီးပါပြီ]", chat_id=call.message.chat.id, message_id=call.message.message_id)
+            bot.answer_callback_query(call.id, "✅ Channel ထဲ လက်ခံပြီး စာရင်းမှတ်ပြီးပါပြီ!")
+            append_status_to_msg(call.message, "✅ [Channel ထဲ Accept လုပ်ပြီး စာရင်းမှတ်ပြီး]")
         except Exception as e:
             bot.answer_callback_query(call.id, f"Accept မရပါ: {e}", show_alert=True)
         return
@@ -930,28 +1197,62 @@ def handle_callbacks(call):
             except Exception:
                 pass
             bot.answer_callback_query(call.id, "❌ ငြင်းပယ်ပြီးပါပြီ!")
-            bot.edit_message_text(call.message.text + "\n\n❌ [Decline လုပ်ပြီးပါပြီ]", chat_id=call.message.chat.id, message_id=call.message.message_id)
+            append_status_to_msg(call.message, "❌ [Decline လုပ်ပြီးပါပြီ]")
         except Exception as e:
             bot.answer_callback_query(call.id, f"Decline မရပါ: {e}", show_alert=True)
         return
 
-    if data.startswith("app_ask_"):
-        target_id = int(data.split("_")[2])
-        bot.answer_callback_query(call.id)
-        pending_approvals[str(call.message.chat.id)] = {"target_id": target_id}
-        bot.send_message(
+    # 1-Click AI Approve
+    if data.startswith("qapp_"):
+        short_id = data.split("_", 1)[1]
+        info = slip_cache.pop(short_id, None)
+        if not info:
+            bot.answer_callback_query(call.id, "⚠️ Bot Restart ဖြစ်သွား၍ ✏️ ပြင်ပြီး Approve ကို နှိပ်ပေးပါ။", show_alert=True)
+            return
+        bot.answer_callback_query(call.id, "✅ Approve လုပ်နေပါသည်...")
+        finalize_approval(
             call.message.chat.id,
-            f"✅ <b>Customer ID:</b> <code>{target_id}</code> အတွက် ဝင်ငွေမှတ်တမ်း ထည့်ရန်—\n\n"
+            info["target_id"],
+            info["ctx"],
+            info["pay_type"],
+            info["amount"],
+            info["txn"],
+            info["cust_name"],
+            source_msg=call.message
+        )
+        return
+
+    # Manual Approve
+    if data.startswith("mapp_"):
+        parts = data.split("_")
+        short_id = parts[1]
+        target_id = int(parts[2])
+        info = slip_cache.get(short_id, {})
+        bot.answer_callback_query(call.id)
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("❌ ပယ်ဖျက်ရန်", callback_data="cancel_app"))
+        pmsg = bot.send_message(
+            call.message.chat.id,
+            f"✏️ <b>Approve ငွေပမာဏ ထည့်ရန်</b> (Customer: <code>{target_id}</code>)\n\n"
             f"<code>အမျိုးအစား/ဇာတ်ကား | ငွေပမာဏ</code> ပုံစံဖြင့် ရိုက်ပို့ပါ—\n"
             f"• <code>1 Movie - ကားနာမည် | 1000</code>\n"
             f"• <code>10 Movies | 5000</code>\n"
             f"• <code>10 to 20 | 2000</code>\n"
             f"• <code>10 to 30 | 4000</code>",
-            parse_mode="HTML"
+            parse_mode="HTML",
+            reply_markup=markup
         )
+        pending_approvals[str(call.message.chat.id)] = {
+            "target_id": target_id,
+            "prompt_msg_id": pmsg.message_id,
+            "pay_type": info.get("pay_type", "KPay"),
+            "txn": info.get("txn", ""),
+            "cust_name": info.get("cust_name"),
+            "source_msg": call.message
+        }
         return
 
-    elif data.startswith("reject_"):
+    if data.startswith("reject_"):
         target_id = int(data.split("_")[1])
         try:
             bot.send_message(
@@ -960,15 +1261,12 @@ def handle_callbacks(call):
                 parse_mode="HTML"
             )
             bot.answer_callback_query(call.id, "⚠️ ပြေစာပြန်ပို့ခိုင်းသည့်စာ ပို့ပြီးပါပြီ!")
-            bot.edit_message_caption(call.message.caption + "\n\n⚠️ [Slip ပြန်ပို့ခိုင်းပြီးပါပြီ]", chat_id=call.message.chat.id, message_id=call.message.message_id)
-        except Exception:
-            try:
-                bot.edit_message_text(call.message.text + "\n\n⚠️ [Slip ပြန်ပို့ခိုင်းပြီးပါပြီ]", chat_id=call.message.chat.id, message_id=call.message.message_id)
-            except Exception:
-                pass
+            append_status_to_msg(call.message, "⚠️ [Slip ပြန်ပို့ခိုင်းပြီးပါပြီ]")
+        except Exception as e:
+            bot.answer_callback_query(call.id, f"ပို့မရပါ: {e}", show_alert=True)
 
 # ----------------------------------------------------
-# ၈။ /start နှင့် Direct Photo Fallback
+# ၁၁။ /start နှင့် Media Handlers (Admin Reply + Customer Slip)
 # ----------------------------------------------------
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
@@ -977,47 +1275,49 @@ def send_welcome(message):
         bot.send_message(ADMIN_ID, f"🔔 <b>Customer အသစ် (@{BOT_USERNAME})</b>\n👤 အမည်: {get_user_display(user)}\n🆔 User ID: <code>{user.id}</code>", parse_mode="HTML")
     bot.reply_to(message, build_start_message(user), parse_mode="HTML", reply_markup=get_main_buttons(), disable_web_page_preview=True)
 
-@bot.message_handler(content_types=['photo', 'document'])
+@bot.message_handler(content_types=['photo', 'document', 'video', 'voice', 'audio', 'sticker'])
 def handle_media(message):
     user = message.from_user
+    # Admin က Customer စာကို ပုံ/ဖိုင်/အသံဖြင့် Reply ပြန်ခြင်း
     if ADMIN_ID and str(message.chat.id) == str(ADMIN_ID):
+        if message.reply_to_message:
+            target_id = extract_target_user_id(message.reply_to_message)
+            if target_id:
+                forward_admin_reply_to_customer(message, target_id)
         return
+
+    if message.content_type not in ('photo', 'document'):
+        bot.reply_to(message, "📸 ငွေလွှဲပြေစာပုံ (Screenshot) ကို <b>\"🧾 ငွေလွှဲပြေစာ ပို့ရန်\"</b> မှတစ်ဆင့် ပေးပို့ပေးပါခင်ဗျာ။", parse_mode="HTML", reply_markup=get_main_buttons())
+        return
+
+    try:
+        if message.photo:
+            finfo = bot.get_file(message.photo[-1].file_id)
+            fname, mime = "slip.jpg", "image/jpeg"
+        else:
+            finfo = bot.get_file(message.document.file_id)
+            fname = message.document.file_name or "slip.jpg"
+            mime = message.document.mime_type or "image/jpeg"
+        file_bytes = bot.download_file(finfo.file_path)
+    except Exception as e:
+        print(f"Download media error: {e}")
+        bot.reply_to(message, "❌ ပုံဖတ်မရပါ၊ ပြန်လည်ပေးပို့ပေးပါ။")
+        return
+
     display_name = get_user_display(user)
     raw_name = get_raw_name(user)
-    caption = html.escape(message.caption or "မှတ်ချက်မပါပါ")
+    is_duplicate, ai_pay = process_payment_slip(
+        user.id, display_name, raw_name, file_bytes, fname, mime,
+        "Direct Upload", "KPay", message.caption or "", "Direct Chat"
+    )
 
-    load_db()
-    slip_hash = compute_media_hash(message)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    used_slips = db_data.setdefault("used_slips", {})
-    prev_record = used_slips.get(slip_hash) if slip_hash else None
-
-    if prev_record:
-        if ADMIN_ID:
-            warn_text = (
-                f"🚨 <b>DUPLICATE SLIP (ပြေစာထပ်နေပါသည်)!</b> (@{BOT_USERNAME})\n\n"
-                f"👤 လက်ရှိပို့သူ: {display_name} (ID: <code>{user.id}</code>)\n"
-                f"📌 ယခင်မှတ်တမ်း: {html.escape(str(prev_record))}\n"
-                f"📝 Caption: {caption}"
-            )
-            bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
-            bot.send_message(ADMIN_ID, warn_text, parse_mode="HTML", reply_markup=get_admin_slip_buttons(user.id))
+    if is_duplicate:
         bot.reply_to(message, "⚠️ <b>သတိပေးချက်</b>\n\nဤငွေလွှဲပြေစာကို ယခင်က အသုံးပြုပြီးသား ဖြစ်နေပါသည်။", parse_mode="HTML", reply_markup=get_main_buttons())
-        return
-
-    if slip_hash:
-        used_slips[slip_hash] = f"{raw_name} ({now_str})"
-        save_db()
-
-    if ADMIN_ID:
-        info_text = f"🧾 <b>Payment Slip (Direct)</b> (@{BOT_USERNAME})\n👤 {display_name}\n🆔 User ID: <code>{user.id}</code>\n🕒 {now_str}\n📝 {caption}"
-        bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
-        bot.send_message(ADMIN_ID, info_text, parse_mode="HTML", reply_markup=get_admin_slip_buttons(user.id))
-
-    bot.reply_to(message, f"✅ ကျေးဇူးတင်ပါတယ် <b>{display_name}</b> — ပြေစာကို Admin ထံ ပေးပို့ပြီးပါပြီ။", parse_mode="HTML", reply_markup=get_main_buttons())
+    else:
+        bot.reply_to(message, f"✅ ကျေးဇူးတင်ပါတယ် <b>{display_name}</b> — ပြေစာ ({html.escape(ai_pay)}) ကို Admin ထံ ပေးပို့ပြီးပါပြီ။", parse_mode="HTML", reply_markup=get_main_buttons())
 
 # ----------------------------------------------------
-# ၉။ Admin Approve Entry + Reply + Customer Menu
+# ၁၂။ Text Handler (Admin Reply + Manual Approve + Customer Chat)
 # ----------------------------------------------------
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
@@ -1025,62 +1325,50 @@ def handle_message(message):
     admin_key = str(message.chat.id)
 
     if ADMIN_ID and admin_key == str(ADMIN_ID):
-        if admin_key in pending_approvals and not message.text.startswith("/"):
-            target_id = pending_approvals.pop(admin_key)["target_id"]
-            parts = [x.strip() for x in message.text.split("|", 1)]
+        # ၁။ Admin က Customer စာကို Swipe လုပ်ပြီး Reply ပြန်နေလျှင် ဦးစားပေး ပို့မည်
+        if message.reply_to_message:
+            pending = pending_approvals.get(admin_key)
+            is_approve_prompt = pending and message.reply_to_message.message_id == pending.get("prompt_msg_id")
+            if not is_approve_prompt:
+                target_id = extract_target_user_id(message.reply_to_message)
+                if target_id:
+                    forward_admin_reply_to_customer(message, target_id)
+                    return
+
+        # ၂။ Manual Approve စောင့်နေလျှင် ဝင်ငွေမှတ်မည်
+        if admin_key in pending_approvals and not (message.text or "").startswith("/"):
+            p = pending_approvals.pop(admin_key)
+            parts = [x.strip() for x in (message.text or "").split("|", 1)]
             item_label = parts[0] if parts and parts[0] else "VIP Package"
             money_num = parse_money_amount(parts[1] if len(parts) > 1 else message.text)
-            money_str = f"{money_num:,} Ks"
-
-            try:
-                bot.send_message(
-                    target_id,
-                    f"🎉 <b>ဂုဏ်ယူပါတယ်ခင်ဗျာ!</b>\n\n"
-                    f"✅ လူကြီးမင်း၏ Payment Slip ကို Admin မှ အတည်ပြုပြီးပါပြီ (<b>{html.escape(item_label)}</b>)။\n"
-                    f"📢 သက်ဆိုင်ရာ Channel Link တွင် Join Request နှိပ်ထားပေးပါဗျ 🙏",
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-
-            cust_name = f"User_{target_id}"
-            try:
-                chat_info = bot.get_chat(target_id)
-                cust_name = f"{chat_info.first_name or ''} {chat_info.last_name or ''}".strip() or (f"@{chat_info.username}" if chat_info.username else cust_name)
-            except Exception:
-                pass
-
-            sent_rep = send_income_to_report_bot(cust_name, item_label, money_str, money_num)
-            rep_note = "📊 @translatemoviesken_bot ဝင်ငွေစာရင်းထဲ ပို့ပြီးပါပြီ!" if sent_rep else "⚠️ REPORT_BOT_TOKEN စစ်ဆေးပါ"
-            bot.reply_to(
-                message,
-                f"✅ <b>Approve ပြီးပါပြီ!</b>\n👤 Customer: <b>{html.escape(cust_name)}</b>\n🎬 Item: <b>{html.escape(item_label)}</b>\n💰 Money: <b>{money_str}</b>\n{rep_note}",
-                parse_mode="HTML"
+            finalize_approval(
+                message.chat.id,
+                p["target_id"],
+                item_label,
+                p.get("pay_type", "KPay"),
+                money_num,
+                p.get("txn", ""),
+                p.get("cust_name"),
+                source_msg=p.get("source_msg")
             )
             return
+        return
 
-        if message.reply_to_message:
-            target_id = extract_target_user_id(message.reply_to_message)
-            if target_id:
-                try:
-                    bot.send_message(target_id, f"📩 <b>Admin မှ စာ -</b>\n\n{html.escape(message.text)}", parse_mode="HTML")
-                    bot.reply_to(message, "✅ Customer ဆီ စာပို့ပြီးပါပြီ။")
-                    return
-                except Exception as e:
-                    bot.reply_to(message, f"❌ ပို့မရပါ: {e}")
-                    return
-
+    # Customer ဘက်မှ စာပို့လာလျှင် Admin ဆီ User ID အပြည့်အစုံဖြင့် ပို့မည်
     if ADMIN_ID and admin_key != str(ADMIN_ID):
         bot.send_message(
             ADMIN_ID,
-            f"💬 <b>Customer စာအသစ်</b> (@{BOT_USERNAME})\n👤 {get_user_display(user)}\n🆔 <code>{user.id}</code>\n✉️ {html.escape(message.text)}",
+            f"💬 <b>Customer စာအသစ်</b> (@{BOT_USERNAME})\n"
+            f"👤 {get_user_display(user)}\n"
+            f"🆔 User ID: <code>{user.id}</code>\n"
+            f"✉️ {html.escape(message.text or '')}",
             parse_mode="HTML"
         )
 
     bot.reply_to(message, build_start_message(user), parse_mode="HTML", reply_markup=get_main_buttons(), disable_web_page_preview=True)
 
 # ----------------------------------------------------
-# ၁၀။ Bot Start
+# ၁၃။ Bot Start
 # ----------------------------------------------------
 def start_bot_polling():
     global BOT_USERNAME
@@ -1094,7 +1382,12 @@ def start_bot_polling():
             bot.remove_webhook()
             time.sleep(2)
             print(f"@{BOT_USERNAME} စတင်အလုပ်လုပ်နေပါပြီ...")
-            bot.polling(non_stop=True, interval=1, timeout=20, allowed_updates=["message", "callback_query", "chat_join_request"])
+            bot.polling(
+                non_stop=True,
+                interval=1,
+                timeout=20,
+                allowed_updates=["message", "callback_query", "chat_join_request", "chat_member"]
+            )
         except Exception as e:
             print(f"Polling error: {e}")
             time.sleep(5)
